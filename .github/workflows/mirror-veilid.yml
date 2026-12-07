@@ -6,7 +6,7 @@ on:
     paths: ['.github/workflows/mirror-veilid.yml']
   schedule:
     # Offset from the hour to reduce GitHub Actions scheduling congestion.
-    - cron: '17 * * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Fetch, synchronize, and verify upstream Git refs
+        id: sync
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,23 +62,19 @@ jobs:
           "Git formats: upstream=$sourceFormat; GitHub=$destinationFormat"
           if ($sourceFormat -notin @('sha1', 'sha256')) { throw "Unsupported upstream hash algorithm: $sourceFormat" }
 
-          $pushRepo = 'upstream.git'
+          # A Git bundle preserves exact objects (including SHA-1 submodule
+          # links) when the destination repository uses a different format.
           if ($sourceFormat -ne $destinationFormat) {
-            git init --bare "--object-format=$destinationFormat" converted.git
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize converted mirror.' }
-            # Bash carries the binary fast-export stream without text decoding.
-            bash -e -o pipefail -c 'git -C upstream.git fast-export --signed-tags=strip --branches --tags | git -C converted.git fast-import --quiet'
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to re-encode upstream Git history.' }
-            $pushRepo = 'converted.git'
+            git -C upstream.git bundle create ../veilid-upstream.bundle --all
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to create source Git bundle.' }
+            git -C upstream.git bundle verify ../veilid-upstream.bundle
+            if ($LASTEXITCODE -ne 0) { throw 'Source Git bundle failed verification.' }
+            'bundle=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "SHA-1/SHA-256 object formats differ ($sourceFormat versus $destinationFormat). An **exact GitLab bundle** is saved as a workflow artifact; GitHub branches were not modified."
+            exit 0
           }
-
-          $mirrorRefs = @(git -C $pushRepo for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags)
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to enumerate converted refs.' }
-          $originalNames = @($sourceRefs | ForEach-Object { ($_ -split ' ', 2)[0] })
-          $convertedNames = @($mirrorRefs | ForEach-Object { ($_ -split ' ', 2)[0] })
-          if (Compare-Object -ReferenceObject $originalNames -DifferenceObject $convertedNames) {
-            throw 'Conversion changed the upstream branch/tag reference set.'
-          }
+          $pushRepo = 'upstream.git'
+          $mirrorRefs = $sourceRefs
 
           # Namespace all mirrored refs. Preserve main, where this scheduled
           # workflow lives, along with any independent development branches.
@@ -127,3 +124,11 @@ jobs:
           $tags = @($expected.Keys | Where-Object { $_.StartsWith('refs/tags/') }).Count
           "Verified $branches branches and $tags tags; source format: $sourceFormat, destination format: $destinationFormat."
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored **$branches branches** and **$tags tags** from [$upstream]($upstream). Git source format: **$sourceFormat**; GitHub object format: **$destinationFormat** (object IDs differ when converted)."
+      - name: Save exact upstream Git repository bundle
+        if: steps.sync.outputs.bundle == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilid-upstream-git-bundle
+          path: veilid-upstream.bundle
+          retention-days: 3
+          if-no-files-found: error
