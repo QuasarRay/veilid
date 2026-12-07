@@ -44,12 +44,36 @@ jobs:
           git -C upstream.git show-ref --verify --quiet refs/heads/main
           if ($LASTEXITCODE -ne 0) { throw 'Upstream main is missing; refusing to prune.' }
 
+          # GitLab uses SHA-256 objects, but this existing GitHub repo uses
+          # SHA-1. Re-encode objects while retaining source trees and ancestry.
+          $sourceFormat = (git -C upstream.git rev-parse --show-object-format).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to detect upstream Git object format.' }
+          $pushRepo = 'upstream.git'
+          if ($sourceFormat -eq 'sha256') {
+            git init --bare --object-format=sha1 converted.git
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize SHA-1 mirror.' }
+            # Bash carries the binary fast-export stream without text decoding.
+            bash -e -o pipefail -c 'git -C upstream.git fast-export --signed-tags=strip --branches --tags | git -C converted.git fast-import --quiet'
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to re-encode SHA-256 history as SHA-1.' }
+            $pushRepo = 'converted.git'
+          } elseif ($sourceFormat -ne 'sha1') {
+            throw "Unsupported upstream hash algorithm: $sourceFormat"
+          }
+
+          $mirrorRefs = @(git -C $pushRepo for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags)
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to enumerate converted refs.' }
+          $originalNames = @($sourceRefs | ForEach-Object { ($_ -split ' ', 2)[0] })
+          $convertedNames = @($mirrorRefs | ForEach-Object { ($_ -split ' ', 2)[0] })
+          if (Compare-Object -ReferenceObject $originalNames -DifferenceObject $convertedNames) {
+            throw 'Conversion changed the upstream branch/tag reference set.'
+          }
+
           # Namespace all mirrored refs. Preserve main, where this scheduled
           # workflow lives, along with any independent development branches.
           $auth = [Convert]::ToBase64String(
             [Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN")
           )
-          git -C upstream.git `
+          git -C $pushRepo `
             -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" `
             push --prune $destination `
             '+refs/heads/*:refs/heads/upstream/*' `
@@ -58,7 +82,7 @@ jobs:
 
           # Verify every mirrored reference, including deletions, by SHA.
           $expected = @{}
-          foreach ($line in $sourceRefs) {
+          foreach ($line in $mirrorRefs) {
             $parts = $line -split ' ', 2
             $name = $parts[0]
             $sha = $parts[1]
@@ -90,5 +114,5 @@ jobs:
 
           $branches = @($expected.Keys | Where-Object { $_.StartsWith('refs/heads/') }).Count
           $tags = @($expected.Keys | Where-Object { $_.StartsWith('refs/tags/') }).Count
-          "Verified $branches branches and $tags tags against $upstream."
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored and verified **$branches branches** and **$tags tags** from [$upstream]($upstream)."
+          "Verified $branches branches and $tags tags; source format: $sourceFormat, destination format: SHA-1."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored **$branches branches** and **$tags tags** from [$upstream]($upstream). Git source format: **$sourceFormat**; GitHub object format: **SHA-1** (object IDs differ when converted)."
