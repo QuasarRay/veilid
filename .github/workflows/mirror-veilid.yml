@@ -44,20 +44,31 @@ jobs:
           git -C upstream.git show-ref --verify --quiet refs/heads/main
           if ($LASTEXITCODE -ne 0) { throw 'Upstream main is missing; refusing to prune.' }
 
-          # GitLab uses SHA-256 objects, but this existing GitHub repo uses
-          # SHA-1. Re-encode objects while retaining source trees and ancestry.
+          # Git repositories with different object formats cannot push
+          # directly to one another; translate via fast-export/import.
           $sourceFormat = (git -C upstream.git rev-parse --show-object-format).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Failed to detect upstream Git object format.' }
+          $destinationHead = @(git ls-remote $destination HEAD)
+          if ($LASTEXITCODE -ne 0 -or $destinationHead.Count -ne 1) {
+            throw 'Failed to detect destination Git object format.'
+          }
+          $destinationOid = ($destinationHead[0] -split '\s+')[0]
+          $destinationFormat = switch ($destinationOid.Length) {
+            40 { 'sha1' }
+            64 { 'sha256' }
+            default { throw "Unexpected GitHub object ID: $destinationOid" }
+          }
+          "Git formats: upstream=$sourceFormat; GitHub=$destinationFormat"
+          if ($sourceFormat -notin @('sha1', 'sha256')) { throw "Unsupported upstream hash algorithm: $sourceFormat" }
+
           $pushRepo = 'upstream.git'
-          if ($sourceFormat -eq 'sha256') {
-            git init --bare --object-format=sha1 converted.git
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize SHA-1 mirror.' }
+          if ($sourceFormat -ne $destinationFormat) {
+            git init --bare "--object-format=$destinationFormat" converted.git
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize converted mirror.' }
             # Bash carries the binary fast-export stream without text decoding.
             bash -e -o pipefail -c 'git -C upstream.git fast-export --signed-tags=strip --branches --tags | git -C converted.git fast-import --quiet'
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to re-encode SHA-256 history as SHA-1.' }
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to re-encode upstream Git history.' }
             $pushRepo = 'converted.git'
-          } elseif ($sourceFormat -ne 'sha1') {
-            throw "Unsupported upstream hash algorithm: $sourceFormat"
           }
 
           $mirrorRefs = @(git -C $pushRepo for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags)
@@ -114,5 +125,5 @@ jobs:
 
           $branches = @($expected.Keys | Where-Object { $_.StartsWith('refs/heads/') }).Count
           $tags = @($expected.Keys | Where-Object { $_.StartsWith('refs/tags/') }).Count
-          "Verified $branches branches and $tags tags; source format: $sourceFormat, destination format: SHA-1."
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored **$branches branches** and **$tags tags** from [$upstream]($upstream). Git source format: **$sourceFormat**; GitHub object format: **SHA-1** (object IDs differ when converted)."
+          "Verified $branches branches and $tags tags; source format: $sourceFormat, destination format: $destinationFormat."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored **$branches branches** and **$tags tags** from [$upstream]($upstream). Git source format: **$sourceFormat**; GitHub object format: **$destinationFormat** (object IDs differ when converted)."
