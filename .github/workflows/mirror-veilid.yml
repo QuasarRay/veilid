@@ -1,0 +1,94 @@
+name: Mirror upstream Veilid
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mirror-veilid.yml']
+  schedule:
+    # Offset from the hour to reduce GitHub Actions scheduling congestion.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: veilid-upstream-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    # Avoid accidental writes if this controller workflow is copied elsewhere.
+    if: github.repository == 'QuasarRay/veilid'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fetch, synchronize, and verify upstream Git refs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESTINATION_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $upstream = 'https://gitlab.com/veilid/veilid.git'
+          $destination = "https://github.com/$env:DESTINATION_REPOSITORY.git"
+
+          # A bare mirror retains upstream commit objects, branches, and tags.
+          git clone --mirror --quiet $upstream upstream.git
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to clone Veilid from GitLab.' }
+
+          $sourceRefs = @(git -C upstream.git for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags)
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to enumerate upstream refs.' }
+          if ($sourceRefs.Count -eq 0) { throw 'Upstream returned no branches or tags; refusing to prune.' }
+          git -C upstream.git show-ref --verify --quiet refs/heads/main
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream main is missing; refusing to prune.' }
+
+          # Namespace all mirrored refs. Preserve main, where this scheduled
+          # workflow lives, along with any independent development branches.
+          $auth = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN")
+          )
+          git -C upstream.git `
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" `
+            push --prune $destination `
+            '+refs/heads/*:refs/heads/upstream/*' `
+            '+refs/tags/*:refs/tags/upstream/*'
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to push mirrored refs to GitHub.' }
+
+          # Verify every mirrored reference, including deletions, by SHA.
+          $expected = @{}
+          foreach ($line in $sourceRefs) {
+            $parts = $line -split ' ', 2
+            $name = $parts[0]
+            $sha = $parts[1]
+            if ($name.StartsWith('refs/heads/')) {
+              $target = 'refs/heads/upstream/' + $name.Substring('refs/heads/'.Length)
+            } elseif ($name.StartsWith('refs/tags/')) {
+              $target = 'refs/tags/upstream/' + $name.Substring('refs/tags/'.Length)
+            } else {
+              throw "Unexpected upstream ref: $name"
+            }
+            $expected[$target] = $sha
+          }
+
+          $remoteRefs = @(git ls-remote --refs $destination 'refs/heads/upstream/*' 'refs/tags/upstream/*')
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect GitHub mirror refs.' }
+          $actual = @{}
+          foreach ($line in $remoteRefs) {
+            $parts = $line -split '\s+', 2
+            $actual[$parts[1]] = $parts[0]
+          }
+
+          $mismatches = @($expected.Keys | Where-Object {
+            -not $actual.ContainsKey($_) -or $actual[$_] -ne $expected[$_]
+          })
+          $stale = @($actual.Keys | Where-Object { -not $expected.ContainsKey($_) })
+          if ($mismatches.Count -gt 0 -or $stale.Count -gt 0) {
+            throw "Mirror verification failed: $($mismatches.Count) missing/mismatched; $($stale.Count) stale refs."
+          }
+
+          $branches = @($expected.Keys | Where-Object { $_.StartsWith('refs/heads/') }).Count
+          $tags = @($expected.Keys | Where-Object { $_.StartsWith('refs/tags/') }).Count
+          "Verified $branches branches and $tags tags against $upstream."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Mirrored and verified **$branches branches** and **$tags tags** from [$upstream]($upstream)."
